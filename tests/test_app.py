@@ -60,6 +60,13 @@ def buckets(start, end, amounts=None, service="LVB", region="China Mainland"):
              "bytes": amounts.get(timestamp, 0)} for timestamp in range(start, end, 300)]
 
 
+def scoped_buckets(start, end, services, regions, amounts=None):
+    """Keep playback fixtures while returning explicit zero PUSH rows."""
+    return [row for service in services for region in regions
+            for row in buckets(start, end, amounts if service == "LVB" else None,
+                               service=service, region=region)]
+
+
 def today_snapshot(client, now, offset=8*3600):
     start = ((now + offset) // 86400) * 86400 - offset
     return {"day_start": start, "checked_at": now, "through": now,
@@ -95,7 +102,8 @@ class MonitorTests(unittest.TestCase):
         self.monitor = Monitor(self.config, self.store, sender=self.sender, client_factory=FakeClient)
         self.packages = patch("traffic_monitor.app.fetch_packages", return_value=[package()]).start()
         self.usage = patch("traffic_monitor.app.fetch_billable_buckets",
-                           side_effect=lambda client, start, end, services, regions: buckets(start, end)).start()
+                           side_effect=lambda client, start, end, services, regions:
+                           scoped_buckets(start, end, services, regions)).start()
         self.today = patch("traffic_monitor.app.fetch_today_downstream",
                            side_effect=today_snapshot, create=True).start()
         patch("traffic_monitor.tencent._open_request", side_effect=AssertionError("Real cloud requests are forbidden")).start()
@@ -106,7 +114,8 @@ class MonitorTests(unittest.TestCase):
 
     def sample(self, now, amounts=None):
         if amounts is not None:
-            self.usage.side_effect = lambda client, start, end, services, regions: buckets(start, end, amounts)
+            self.usage.side_effect = lambda client, start, end, services, regions: scoped_buckets(
+                start, end, services, regions, amounts)
         success = self.monitor.sample(now)
         self.monitor.queue.drain(now)
         return success
@@ -125,8 +134,8 @@ class MonitorTests(unittest.TestCase):
     def test_uncalibrated_account_keeps_hourly_usage_without_claiming_balance(self):
         config = validate_config(raw_config(self.path, calibrated=False))
         monitor = Monitor(config, self.store, sender=self.sender, client_factory=FakeClient)
-        self.usage.side_effect = lambda client, start, end, services, regions: buckets(
-            start, end, {t: 1 for t in range(ANCHOR, ANCHOR + 3600, 300)})
+        self.usage.side_effect = lambda client, start, end, services, regions: scoped_buckets(
+            start, end, services, regions, {t: 1 for t in range(ANCHOR, ANCHOR + 3600, 300)})
         self.assertFalse(monitor.sample(ANCHOR + 3600))
         text = monitor.report_text(ANCHOR + 3600, ANCHOR + 3600)
         self.assertIn("未校准", text)
@@ -229,7 +238,7 @@ class MonitorTests(unittest.TestCase):
         def usage_for(client, start, end, services, regions):
             if "坏账号" in client.secret_id:
                 raise TencentError("AuthFailure.SecretIdNotFound", "invalid key")
-            return buckets(start, end)
+            return scoped_buckets(start, end, services, regions)
 
         self.packages.side_effect = packages_for
         self.usage.side_effect = usage_for
@@ -262,7 +271,9 @@ class MonitorTests(unittest.TestCase):
 
     def test_old_data_does_not_generate_a_healthy_or_business_alert(self):
         self.usage.side_effect = None
-        self.usage.return_value = buckets(ANCHOR, ANCHOR + 300, {ANCHOR: 91})
+        self.usage.return_value = scoped_buckets(ANCHOR, ANCHOR + 300,
+                                               self.config["accounts"][0]["services"],
+                                               ["China Mainland"], {ANCHOR: 91})
         self.assertFalse(self.sample(ANCHOR + 1800))
         self.assertFalse(self.record()["quality"])
         self.assertTrue(any("落后" in text for text in self.sender.route("error")))
@@ -270,13 +281,16 @@ class MonitorTests(unittest.TestCase):
 
     def test_missing_region_or_internal_interval_is_an_error_not_zero_usage(self):
         self.config["accounts"][0]["regions"] = ["China Mainland", "Europe"]
+        self.usage.side_effect = lambda client, start, end, services, regions: scoped_buckets(
+            start, end, services, ["China Mainland"])
         self.assertFalse(self.sample(ANCHOR + 300))
         self.assertIn("LVB/Europe", self.record()["result"]["missing_dimensions"])
         self.assertFalse(self.record()["quality"])
         self.config["accounts"][0]["regions"] = ["China Mainland"]
         self.usage.side_effect = None
-        self.usage.return_value = [buckets(ANCHOR, ANCHOR + 300)[0],
-                                   buckets(ANCHOR + 600, ANCHOR + 900)[0]]
+        services = self.config["accounts"][0]["services"]
+        self.usage.return_value = (scoped_buckets(ANCHOR, ANCHOR + 300, services, ["China Mainland"])
+                                  + scoped_buckets(ANCHOR + 600, ANCHOR + 900, services, ["China Mainland"]))
         self.assertFalse(self.sample(ANCHOR + 900))
         self.assertGreater(self.record()["result"]["internal_missing_intervals"], 0)
         self.assertEqual([], self.sender.route("normal"))
@@ -305,7 +319,8 @@ class MonitorTests(unittest.TestCase):
                         if timestamp >= full_until and (missing_region is None or region == missing_region):
                             continue
                         result.append({"time": timestamp, "service": service, "region": region,
-                                       "bytes": revised.get((timestamp, service, region), 1_000_000_000)})
+                                       "bytes": revised.get((timestamp, service, region),
+                                                            0 if service == "PUSH" else 1_000_000_000)})
             return result
 
         self.usage.side_effect = fetch
@@ -603,7 +618,7 @@ class MonitorTests(unittest.TestCase):
 
         def initial(client, start, end, services, regions):
             cutoff = ANCHOR + (3300 if "账号 B" in client.secret_id else 3900)
-            return buckets(start, min(end, cutoff))
+            return scoped_buckets(start, min(end, cutoff), services, regions)
 
         self.usage.side_effect = initial
         self.sample(ANCHOR + 3900)
@@ -640,7 +655,7 @@ class MonitorTests(unittest.TestCase):
     def test_continuous_cutoff_stops_at_first_gap_even_with_later_complete_data(self):
         self.use_reporting()
         self.usage.side_effect = lambda client, start, end, services, regions: [
-            row for row in buckets(start, end) if row["time"] != ANCHOR + 600]
+            row for row in scoped_buckets(start, end, services, regions) if row["time"] != ANCHOR + 600]
         self.sample(ANCHOR + 3900)
         usage = window_usage(self.record()["usage"], ANCHOR, ANCHOR + 3600, self.config["accounts"][0])
         self.assertEqual(11, usage["complete"])
@@ -650,7 +665,8 @@ class MonitorTests(unittest.TestCase):
     def test_explicit_zero_rows_complete_the_hour(self):
         self.use_reporting()
         self.begin_hour()
-        self.usage.side_effect = lambda client, start, end, services, regions: buckets(start, end)
+        self.usage.side_effect = lambda client, start, end, services, regions: scoped_buckets(
+            start, end, services, regions)
         self.sample(ANCHOR + 3900)
         self.assertTrue(self.send_hour())
         self.assertIn("一小时内流量包用量：0.000000 TB", self.sender.route("normal")[-1])
@@ -659,7 +675,9 @@ class MonitorTests(unittest.TestCase):
     def test_optional_push_is_in_package_usage_but_not_today_downstream_total(self):
         self.use_reporting()
         self.config["accounts"][0]["services"] = ["LVB", "PUSH"]
-        self.report_usage(ANCHOR + 3900)
+        self.report_usage(ANCHOR + 3900, revised={
+            (timestamp, "PUSH", "China Mainland"): 1_000_000_000
+            for timestamp in range(ANCHOR, ANCHOR + 3900, 300)})
         self.sample(ANCHOR + 3900)
         usage = window_usage(self.record()["usage"], ANCHOR, ANCHOR + 3600, self.config["accounts"][0])
         self.assertEqual(Decimal(12_000_000_000), usage["raw"])

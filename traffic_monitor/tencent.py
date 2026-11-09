@@ -1,7 +1,8 @@
 """Tencent Cloud CSS API access using the standard-library TC3 signer.
 
 The API's five-minute granularity is not a data-freshness guarantee. Missing
-records deliberately remain missing; callers must check coverage and age.
+playback records remain missing. Successful upstream responses use zero local
+estimates for unreported intervals, as required by this monitor's PUSH policy.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -250,9 +251,10 @@ def fetch_today_downstream(client, now, offset=8 * 3600):
 def fetch_billable_buckets(client, start, end, services, regions):
     """Collect explicit per-service/per-region five-minute usage in [start,end).
 
-    PUSH is optional upstream *usage*. Whether it is billable depends on daily
-    global push/play conditions; callers must opt in to that conservative scope.
-    A missing or empty data list never creates synthetic zero-usage buckets.
+    PUSH is upstream *usage*, conservatively folded into package consumption.
+    For a successful PUSH response, unreported intervals count as zero in this
+    local estimate. Playback data still requires explicit interval records.
+    Request failures and malformed responses never become zero usage.
     """
     if (isinstance(start, bool) or isinstance(end, bool) or not isinstance(start, int)
             or not isinstance(end, int) or start < 0 or end <= start or start % 300 or end % 300):
@@ -289,6 +291,16 @@ def fetch_billable_buckets(client, start, end, services, regions):
                     if key in collected and collected[key]["bytes"] != amount:
                         raise TencentError("InvalidResponse", "Conflicting duplicate usage buckets in one response")
                     collected[key] = {"time": timestamp, "service": service, "region": region, "bytes": amount}
+                if service == "PUSH":
+                    if not items and "SumFlux" in response and _bytes(response["SumFlux"]) > 0:
+                        raise TencentError("InvalidResponse", "PUSH response has positive SumFlux but no usage records")
+                    # Unused upstream regions commonly return no rows. Keep
+                    # them in the configured scope without raising missing-data
+                    # alerts; later lookbacks replace these local zero estimates.
+                    for timestamp in range(chunk_start, chunk_end, 300):
+                        key = (timestamp, service, region)
+                        collected.setdefault(key, {"time": timestamp, "service": service,
+                                                   "region": region, "bytes": 0})
         chunk_start = chunk_end
     return [collected[key] for key in sorted(collected)]
 

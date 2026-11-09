@@ -46,7 +46,7 @@
       "secret_key": "",
       "session_token": "",
       "endpoint": "live.intl.tencentcloudapi.com",
-      "services": ["LVB", "LEB"],
+      "services": ["LVB", "LEB", "PUSH"],
       "regions": ["China Mainland", "Asia Pacific I", "Asia Pacific II", "Asia Pacific III", "Europe", "North America", "South America", "Middle East", "Africa"],
       "anchor": {
         "revision": "initial",

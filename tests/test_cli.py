@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from traffic_monitor.__main__ import main
 from traffic_monitor.tencent import TencentError
-from test_app import ANCHOR, FakeClient, buckets, package, raw_config, today_snapshot
+from test_app import ANCHOR, FakeClient, package, raw_config, scoped_buckets, today_snapshot
 
 
 class CliTests(unittest.TestCase):
@@ -24,7 +24,8 @@ class CliTests(unittest.TestCase):
         patch("traffic_monitor.app.TencentClient", FakeClient).start()
         self.packages = patch("traffic_monitor.app.fetch_packages", return_value=[package()]).start()
         self.usage = patch("traffic_monitor.app.fetch_billable_buckets",
-                           side_effect=lambda client, start, end, services, regions: buckets(start, end)).start()
+                           side_effect=lambda client, start, end, services, regions:
+                           scoped_buckets(start, end, services, regions)).start()
         self.today = patch("traffic_monitor.app.fetch_today_downstream",
                            side_effect=today_snapshot, create=True).start()
         self.send = patch("traffic_monitor.notifications.LarkSender.send").start()
