@@ -1,4 +1,5 @@
 import copy
+from decimal import Decimal
 import json
 import unittest
 
@@ -26,6 +27,23 @@ class LedgerTests(unittest.TestCase):
         self.assertFalse(result["coverage_complete"])
         self.assertEqual(1, result["missing_intervals"])
         self.assertEqual(0, result["internal_missing_intervals"])
+
+    def test_all_twenty_seven_supplied_deduction_ratios(self):
+        regions = ["China Mainland", "Asia Pacific I", "Asia Pacific II", "Asia Pacific III",
+                   "North America", "Europe", "Middle East", "Africa", "South America"]
+        standard = ["1", "1.7692", "2.9231", "2.6923", "1.6923", "1.6923", "4.6154", "4.6154", "3.9615"]
+        quick = ["2", "3.5385", "5.8462", "5.3846", "3.3846", "3.3846", "9.2308", "9.2308", "7.9231"]
+        for service, ratios in (("LVB", standard), ("LEB", quick), ("PUSH", standard)):
+            for region, ratio in zip(regions, ratios):
+                with self.subTest(service=service, region=region):
+                    ledger = new_ledger(self.anchor, 100 * 10**12, 100 * 10**12)
+                    upsert_buckets(ledger, [self.bucket(amount=10**12, service=service, region=region)],
+                                   self.anchor + 300)
+                    result = calculate(ledger, self.anchor + 300, safety_seconds=0,
+                                       expected_dimensions=[{"service": service, "region": region}])
+                    expected = Decimal(ratio) * 10**12
+                    self.assertEqual(expected, Decimal(result["consumed_bytes"]))
+                    self.assertEqual(100 * 10**12 - expected, Decimal(result["estimated_remaining_bytes"]))
 
     def test_global_types_and_overrides_are_separate(self):
         upsert_buckets(self.ledger, [self.bucket(amount=100, service="LVB"),

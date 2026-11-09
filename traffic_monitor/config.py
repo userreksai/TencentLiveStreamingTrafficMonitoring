@@ -173,12 +173,16 @@ def validate_config(raw, path=None):
         account.setdefault("endpoint", "live.intl.tencentcloudapi.com")
         if account["endpoint"] not in ("live.intl.tencentcloudapi.com", "live.tencentcloudapi.com"):
             raise ConfigError("账号 endpoint 必须为腾讯云直播官方域名")
-        for key, allowed, default in (("services", ("LVB", "LEB", "PUSH"), ["LVB", "LEB"]),
+        for key, allowed, default in (("services", ("LVB", "LEB", "PUSH"), ["LVB", "LEB", "PUSH"]),
                                       ("regions", REGIONS, REGIONS)):
             values = account.get(key, default)
             if not isinstance(values, list) or not values or any(v not in allowed for v in values):
                 raise ConfigError("账号 %s 的 %s 无效" % (name, key))
             account[key] = list(dict.fromkeys(values))
+        # Existing JSON files often explicitly list playback services only.
+        # Include upstream usage without rewriting the user's configuration.
+        if "PUSH" not in account["services"]:
+            account["services"].append("PUSH")
         names = account.get("package_names", {})
         if not isinstance(names, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in names.items()):
             raise ConfigError("package_names 必须是包 ID 到名称的映射")
@@ -203,6 +207,14 @@ def validate_config(raw, path=None):
                                   "total_bytes": int(total * 10**12)}
         anchor_fingerprint = {"anchor": anchor, "regions": account["regions"], "services": account["services"]}
         account["_anchor_id"] = hashlib.sha256(json.dumps(anchor_fingerprint, sort_keys=True).encode()).hexdigest()
+        # Only an otherwise identical pre-PUSH scope may migrate its ledger.
+        # Keep list order to match the exact fingerprint used by older versions.
+        previous_services = [service for service in account["services"] if service != "PUSH"]
+        account.pop("_pre_push_anchor_id", None)
+        if previous_services:
+            previous_fingerprint = dict(anchor_fingerprint, services=previous_services)
+            account["_pre_push_anchor_id"] = hashlib.sha256(
+                json.dumps(previous_fingerprint, sort_keys=True).encode()).hexdigest()
         account["_id"] = hashlib.sha256((name + "\n" + account["secret_id"]).encode()).hexdigest()[:24]
     cfg["_path"] = str(Path(path).resolve()) if path else None
     return cfg

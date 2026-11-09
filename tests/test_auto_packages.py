@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from test_app import ANCHOR, CaptureSender, FakeClient, buckets, raw_config, today_snapshot
+from test_app import ANCHOR, CaptureSender, FakeClient, raw_config, scoped_buckets, today_snapshot
 from traffic_monitor.app import Monitor
 from traffic_monitor.__main__ import main
 from traffic_monitor.config import validate_config
@@ -49,7 +49,7 @@ class AutoPackageTests(unittest.TestCase):
         self.plans = [plan()]
         self.packages = patch("traffic_monitor.app.fetch_packages", side_effect=lambda _client: self.plans).start()
         self.usage = patch("traffic_monitor.app.fetch_billable_buckets", side_effect=lambda _client, start, end, _services, _regions:
-                           buckets(start, end, self.amounts)).start()
+                           scoped_buckets(start, end, _services, _regions, self.amounts)).start()
         patch("traffic_monitor.app.fetch_today_downstream", side_effect=today_snapshot).start()
         patch("traffic_monitor.tencent._open_request", side_effect=AssertionError("Real cloud requests are forbidden")).start()
         self.addCleanup(patch.stopall)
@@ -155,7 +155,8 @@ class AutoPackageTests(unittest.TestCase):
         self.assertFalse(self.sample(900))
         self.assertFalse(self.record()["quality"])
         self.restart()
-        self.usage.side_effect = lambda _client, start, end, _services, _regions: buckets(start, end, self.amounts)
+        self.usage.side_effect = lambda _client, start, end, _services, _regions: scoped_buckets(
+            start, end, _services, _regions, self.amounts)
         self.assertTrue(self.sample(1200))
         self.assertTrue(self.sample(1500))
         self.assertEqual(str(140 * MB), self.record()["result"]["estimated_remaining_bytes"])

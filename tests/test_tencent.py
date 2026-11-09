@@ -139,6 +139,41 @@ class UsageBucketTests(unittest.TestCase):
         self.assertEqual("DescribePushBandwidthAndFluxList", action)
         self.assertNotIn("ServiceName", params)
 
+    def test_successful_empty_upstream_counts_as_zero_for_all_regions(self):
+        self.client.call.return_value = {"DataInfoList": [], "SumFlux": 0}
+        rows = self.fetch(["PUSH"], list(REGIONS))
+        self.assertEqual(2 * len(REGIONS), len(rows))
+        self.assertEqual(set(REGIONS), {row["region"] for row in rows})
+        self.assertEqual({self.start, self.start + 300}, {row["time"] for row in rows})
+        self.assertTrue(all(row["bytes"] == 0 for row in rows))
+
+    def test_partial_upstream_preserves_usage_and_fills_only_missing_intervals(self):
+        self.client.call.return_value = {"DataInfoList": [
+            {"Time": "2026-10-28T00:00:00Z", "Flux": "1.25"},
+        ]}
+        rows = self.fetch(["PUSH"])
+        self.assertEqual([1_250_000, 0], [row["bytes"] for row in rows])
+        self.client.call.return_value = {"DataInfoList": [
+            {"Time": "2026-10-28T00:05:00Z", "Flux": "2.5"},
+        ]}
+        self.assertEqual([0, 2_500_000], [row["bytes"] for row in self.fetch(["PUSH"])])
+
+    def test_positive_upstream_total_without_records_is_an_error(self):
+        self.client.call.return_value = {"DataInfoList": [], "SumFlux": "1"}
+        with self.assertRaises(TencentError):
+            self.fetch(["PUSH"])
+
+    def test_failed_or_malformed_upstream_is_not_zero_usage(self):
+        self.client.call.side_effect = TencentError("InternalError", "offline failure")
+        with self.assertRaises(TencentError):
+            self.fetch(["PUSH"])
+        self.client.call.side_effect = None
+        for response in ({}, {"DataInfoList": None}, {"DataInfoList": [
+                {"Time": "2026-10-28T00:00:00Z", "Flux": None}]}):
+            with self.subTest(response=response), self.assertRaises(TencentError):
+                self.client.call.return_value = response
+                self.fetch(["PUSH"])
+
     def test_splits_at_utc_midnight_and_ignores_inclusive_end_points(self):
         self.start = utc("2026-10-28T23:55:00Z")
         self.end = self.start + 900

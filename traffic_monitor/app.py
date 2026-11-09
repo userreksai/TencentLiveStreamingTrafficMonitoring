@@ -200,16 +200,35 @@ class Monitor:
 
     def record_for(self, account, now):
         record = self.store.state["accounts"].setdefault(account["_id"], {})
+        had_ledger = bool(record.get("ledger"))
         if record.get("anchor_id") != account["_anchor_id"]:
             previous = record.get("anchor_id")
-            record.clear()
-            record.update(anchor_id=account["_anchor_id"], name=account["name"], quality=False)
-            if account["_anchor"]:
-                anchor = account["_anchor"]
-                record["ledger"] = new_ledger(anchor["time"], anchor["remaining_bytes"], anchor["total_bytes"])
-            if previous:
+            if (previous is not None and previous == account.get("_pre_push_anchor_id")
+                    and account["_anchor"] is not None and record.get("ledger")):
+                # Adding upstream accounting must not discard dated purchases,
+                # refunds, usage revisions or already-delivered alert latches.
+                record["anchor_id"] = account["_anchor_id"]
+            else:
+                record.clear()
+                record.update(anchor_id=account["_anchor_id"], name=account["name"], quality=False)
+                if account["_anchor"]:
+                    anchor = account["_anchor"]
+                    record["ledger"] = new_ledger(anchor["time"], anchor["remaining_bytes"], anchor["total_bytes"])
+                if previous:
+                    self.discard_balance_alerts(account["_id"])
+                    self.queue.incident(account["name"] + "/calibration", "计算基准或统计范围已更改，已按新配置重新建立台账。", now)
+        if (account["_anchor"] is not None and record.get("ledger")
+                and "PUSH" in account["services"] and record.get("push_history_version") != 1
+                and not record.get("push_backfill_pending")):
+            # Also backfill older releases that already enabled PUSH. Their
+            # recent lookback alone cannot repair a multi-day historical gap.
+            record.update(quality=False, push_backfill_pending=True,
+                          push_backfill_until=now // 300 * 300)
+            if had_ledger:
                 self.discard_balance_alerts(account["_id"])
-                self.queue.incident(account["name"] + "/calibration", "计算基准或统计范围已更改，已按新配置重新建立台账。", now)
+                self.discard_queued_reports()
+            self.store.save()
+            LOG.info("账号 %s 正从原基准补采历史推流，原购包台账已保留", account["name"])
         return record
 
     def sample(self, now):
@@ -243,8 +262,9 @@ class Monitor:
                     last_success = record.get("last_success", anchor["time"])
                     start = max(anchor["time"], min(end - self.config["sampling"]["lookback_minutes"] * 60,
                                                     last_success - self.config["sampling"]["lookback_minutes"] * 60))
-                    prior = record.get("result", {})
-                    if prior.get("internal_missing_intervals") or prior.get("missing_dimensions"):
+                    prior = record.get("result") or {}
+                    if (record.get("push_backfill_pending") or prior.get("internal_missing_intervals")
+                            or prior.get("missing_dimensions")):
                         start = anchor["time"]
                 else:
                     start = end - self.config["sampling"]["lookback_minutes"] * 60
@@ -262,6 +282,19 @@ class Monitor:
                                        expected_dimensions=dimensions(account))
                     record["result"] = result
                     faults.extend(self.quality_faults(result))
+                    if record.get("push_backfill_pending"):
+                        # The migration target is fixed, so a normal delayed
+                        # live tail cannot keep historical backfill pending forever.
+                        through = result["latest_data_time"]
+                        if (through is not None and through >= record["push_backfill_until"]
+                                and not result["missing_dimensions"]
+                                and not result["internal_missing_intervals"]):
+                            record.pop("push_backfill_pending")
+                            record.pop("push_backfill_until")
+                            record["push_history_version"] = 1
+                            LOG.info("账号 %s 的历史推流用量已补齐并纳入扣量", name)
+                        else:
+                            faults.append("推流历史用量尚未补齐，暂不能可靠计算余额")
                     official = record.get("official")
                     if official and official["checked_at"] == now:
                         # A lower settled balance is already evidence of a discrepancy;

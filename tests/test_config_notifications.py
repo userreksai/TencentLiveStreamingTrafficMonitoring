@@ -1,6 +1,7 @@
 """Offline configuration, secret handling and durable delivery regression tests."""
 
 from copy import deepcopy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -32,6 +33,51 @@ def raw_config():
 
 
 class ConfigTests(unittest.TestCase):
+    def test_push_is_included_for_defaults_and_explicit_playback_scopes(self):
+        for services in (None, ["LVB"], ["LVB", "LEB"], ["LEB", "LVB", "LVB"]):
+            with self.subTest(services=services):
+                raw = raw_config()
+                if services is None:
+                    raw["accounts"][0].pop("services")
+                else:
+                    raw["accounts"][0]["services"] = services
+                original = deepcopy(raw)
+                account = validate_config(raw)["accounts"][0]
+                expected = list(dict.fromkeys(services or ["LVB", "LEB"])) + ["PUSH"]
+                self.assertEqual(expected, account["services"])
+                self.assertEqual(original, raw)
+
+    def test_pre_push_fingerprint_matches_exact_legacy_scope(self):
+        for services in (["LVB"], ["LVB", "LEB"], ["LEB", "LVB", "PUSH"]):
+            with self.subTest(services=services):
+                raw = raw_config()
+                raw["accounts"][0].update(services=services, anchor={
+                    "revision": "original", "usage_start": "2026-10-30T00:00:00+08:00",
+                    "remaining_tb": "40", "total_tb": "100",
+                })
+                old_scope = {"anchor": raw["accounts"][0]["anchor"],
+                             "regions": ["Asia Pacific I"],
+                             "services": [service for service in services if service != "PUSH"]}
+                expected = hashlib.sha256(json.dumps(old_scope, sort_keys=True).encode()).hexdigest()
+                account = validate_config(raw)["accounts"][0]
+                self.assertEqual(expected, account["_pre_push_anchor_id"])
+                self.assertNotEqual(expected, account["_anchor_id"])
+                raw["accounts"][0]["anchor"]["revision"] = "changed"
+                self.assertNotEqual(expected, validate_config(raw)["accounts"][0]["_pre_push_anchor_id"])
+
+    def test_explicit_push_is_not_duplicated_and_keeps_its_scope_fingerprint(self):
+        raw = raw_config()
+        raw["accounts"][0]["services"] = ["PUSH", "LVB", "PUSH"]
+        original = deepcopy(raw)
+        expected_scope = {"anchor": {}, "regions": ["Asia Pacific I"], "services": ["PUSH", "LVB"]}
+        expected = hashlib.sha256(json.dumps(expected_scope, sort_keys=True).encode()).hexdigest()
+        account = validate_config(raw)["accounts"][0]
+        self.assertEqual(["PUSH", "LVB"], account["services"])
+        self.assertEqual(expected, account["_anchor_id"])
+        self.assertEqual(original, raw)
+        raw["accounts"][0]["services"] = ["PUSH"]
+        self.assertNotIn("_pre_push_anchor_id", validate_config(raw)["accounts"][0])
+
     def test_defaults_are_five_minutes_hourly_and_beijing_clock(self):
         cfg = validate_config(raw_config())
         self.assertEqual(300, cfg["sampling"]["interval_seconds"])
