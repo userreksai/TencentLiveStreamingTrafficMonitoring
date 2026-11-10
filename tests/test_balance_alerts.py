@@ -98,18 +98,28 @@ class BalanceAlertTests(unittest.TestCase):
         self.assertEqual(1, len(self.sender.route("balance")))
         self.assertIn("不足 10%", self.sender.route("balance")[0])
 
-    def test_runway_shortage_is_once_even_if_it_recovers_then_drops_again(self):
+    def test_cancelled_runway_reminder_stays_disabled_for_legacy_config_and_restart(self):
         self.config["alerts"]["runway_minutes"] = 60
-        self.emit(80, runway=3600)
-        self.assertEqual([], self.sender.route("balance"))
-        self.emit(80, ANCHOR + 600, runway=3599)
-        self.emit(80, ANCHOR + 4200, runway=1800)
-        self.emit(80, ANCHOR + 7800, runway=7200)
+        for index, runway in enumerate((3000, 1800, 7200, 600)):
+            self.assertTrue(self.emit(80, ANCHOR + 300 * (index + 1), runway=runway))
+        self.assertNotIn("last_runway_at", self.record())
         self.restart()
-        self.emit(80, ANCHOR + 11400, runway=600)
-        self.assertEqual(1, len(self.sender.route("balance")))
-        self.assertIn("预计支撑", self.sender.route("balance")[0])
+        self.assertTrue(self.emit(80, ANCHOR + 11400, runway=0))
+        self.assertEqual([], self.sender.route("balance"))
         self.assertEqual([], self.sender.route("normal"))
+        self.assertEqual([], self.sender.route("error"))
+        self.assertNotIn("last_runway_at", self.record())
+
+    def test_cancelled_runway_keeps_percentage_and_exhaustion_alerts(self):
+        self.config["alerts"]["runway_minutes"] = 60
+        for index, percent in enumerate((49, 9, 0)):
+            self.assertTrue(self.emit(percent, ANCHOR + 300 * (index + 1), runway=60))
+        alerts = self.sender.route("balance")
+        self.assertEqual(3, len(alerts))
+        self.assertIn("不足 50%", alerts[0])
+        self.assertIn("不足 10%", alerts[1])
+        self.assertIn("估算已耗尽", alerts[2])
+        self.assertFalse(any("预计支撑" in text for text in alerts))
 
     def test_missing_group_keeps_threshold_eligible_and_hourly_messages_independent(self):
         self.config["lark"]["balance_webhook"] = ""
@@ -127,12 +137,16 @@ class BalanceAlertTests(unittest.TestCase):
         self.emit(46, ANCHOR + 600)
         self.assertEqual(1, len(self.sender.route("balance")))
 
-    def test_missing_group_does_not_consume_runway_marker(self):
+    def test_cancelled_runway_does_not_require_balance_group(self):
         self.config["lark"]["balance_webhook"] = ""
         self.config["alerts"]["runway_minutes"] = 60
-        self.emit(80, runway=600)
+        self.assertTrue(self.emit(80, runway=600))
+        self.restart()
+        self.assertTrue(self.emit(80, ANCHOR + 600, runway=300))
         self.assertNotIn("last_runway_at", self.record())
         self.assertEqual([], self.sender.route("balance"))
+        self.assertEqual([], self.sender.route("error"))
+        self.assertNotIn("lark/balance", self.store.state["errors"])
 
     def test_changing_group_does_not_rearm_an_already_delivered_threshold(self):
         self.emit(46)

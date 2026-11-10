@@ -97,8 +97,8 @@ class Monitor:
     def migrate_balance_alerts(self):
         """Move pending legacy business alerts off the hourly route once.
 
-        Keep all parts of the most severe pending threshold and the latest
-        runway reminder for each account. Persisted threshold latches survive.
+        Keep all parts of the most severe pending threshold for each account.
+        Remove retired runway reminders. Persisted threshold latches survive.
         """
         original = self.store.state["outbox"]
         migrated = []
@@ -106,34 +106,29 @@ class Monitor:
         identities = {}
         obsolete = set()
         for source in original:
+            if source["id"].startswith(("normal/runway/", "balance/runway/")):
+                continue
             item = source
-            if item["id"].startswith(("normal/threshold/", "normal/runway/")):
+            if item["id"].startswith("normal/threshold/"):
                 item = dict(item, route="balance", id="balance/" + item["id"].split("/", 1)[1])
             migrated.append(item)
             parts = item["id"].split("/")
             if item["route"] != "balance" or len(parts) < 5:
                 continue
             kind = parts[1]
-            if kind not in ("threshold", "runway"):
+            if kind != "threshold" or len(parts) != 6:
                 continue
             logical = item["id"].rsplit("/", 1)[0]
-            if kind == "threshold":
-                if len(parts) != 6:
+            try:
+                level = Decimal("-Infinity") if parts[3] == "exhausted" else Decimal(parts[3])
+                if parts[3] != "exhausted" and not level.is_finite():
                     continue
-                try:
-                    level = Decimal("-Infinity") if parts[3] == "exhausted" else Decimal(parts[3])
-                    if parts[3] != "exhausted" and not level.is_finite():
-                        continue
-                except InvalidOperation:
-                    continue
-                previous = self.store.state["accounts"].get(parts[2], {}).get("last_threshold")
-                if previous is not None and _more_severe(previous, parts[3]):
-                    obsolete.add(item["id"])
-                    continue
-            else:
-                if len(parts) != 5:
-                    continue
-                level = Decimal(0)
+            except InvalidOperation:
+                continue
+            previous = self.store.state["accounts"].get(parts[2], {}).get("last_threshold")
+            if previous is not None and _more_severe(previous, parts[3]):
+                obsolete.add(item["id"])
+                continue
             group = (kind, parts[2])
             rank = (level, -item["created_at"], logical)
             identities[item["id"]] = (group, logical)
@@ -157,11 +152,6 @@ class Monitor:
         for (kind, key), (rank, logical) in chosen.items():
             record = self.store.state["accounts"].get(key)
             if record is None:
-                continue
-            if kind == "runway":
-                if record.get("last_runway_at") is None:
-                    record["last_runway_at"] = -rank[1]
-                    updated = True
                 continue
             tag = logical.split("/")[3]
             previous = record.get("last_threshold")
@@ -404,11 +394,8 @@ class Monitor:
         levels = [Decimal(level) for level in self.config["alerts"]["remaining_percent"] if percent < Decimal(level)]
         tag = "exhausted" if Decimal(result["estimated_remaining_bytes"]) <= 0 else (str(min(levels)) if levels else None)
         previous = record.get("last_threshold")
-        runway = result["safe_runway_seconds"]
-        limit = self.config["alerts"]["runway_minutes"] * 60
-        runway_low = bool(limit and runway is not None and runway < limit)
         if not self.config["lark"].get("balance_webhook"):
-            if tag is not None or runway_low:
+            if tag is not None:
                 self.queue.incident("lark/balance", "余量告警群未配置：请填写 lark.balance_webhook。余量提醒暂不发送，不会改投小时通知群。",
                                     now, fingerprint="MissingConfiguration")
             return
@@ -431,11 +418,6 @@ class Monitor:
                 self.discard_balance_alerts(account["_id"], kinds=("threshold",))
                 record.update(last_threshold=tag, last_threshold_at=now)
                 self.queue.enqueue("balance", "threshold/%s/%s/%s" % (account["_id"], tag, now), text, now)
-        if runway_low and record.get("last_runway_at") is None:
-            record["last_runway_at"] = now
-            self.queue.enqueue("balance", "runway/%s/%s" % (account["_id"], now),
-                               "【腾讯云直播流量即将不足】\n账号：%s\n按近期较高消耗速率，安全可用量预计支撑约 %s 分钟。\n请及时核查并购买流量包。此时长为预测，不保证后续流量不突增。" % (
-                                   account["name"], runway // 60), now)
         self.store.save()
 
     def window_status(self, slot):

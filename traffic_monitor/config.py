@@ -116,8 +116,9 @@ def validate_config(raw, path=None):
     if not isinstance(levels, list) or not levels:
         raise ConfigError("alerts.remaining_percent 必须为非空数组")
     alerts["remaining_percent"] = sorted({str(number(v, "告警百分比", 0, 100)) for v in levels}, key=Decimal, reverse=True)
+    # runway_minutes is accepted for legacy configurations; runway alerts are retired.
     for key, default, low in (("repeat_seconds", 0, 0), ("error_repeat_seconds", 1800, 60),
-                               ("safety_seconds", 900, 0), ("runway_minutes", 60, 0)):
+                               ("safety_seconds", 900, 0), ("runway_minutes", 0, 0)):
         alerts[key] = integer(alerts.get(key, default), "alerts." + key, low, 604800)
     alerts["safety_factor"] = str(number(alerts.get("safety_factor", "1.10"), "alerts.safety_factor", 1, 10))
     alerts["reconciliation_tolerance_percent"] = str(number(
