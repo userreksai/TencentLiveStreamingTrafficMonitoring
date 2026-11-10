@@ -42,6 +42,12 @@ class BalanceConfigTests(unittest.TestCase):
             if not key.startswith("balance_"):
                 self.assertEqual(value, cfg["lark"][key])
 
+    def test_cancelled_runway_setting_defaults_to_zero_and_accepts_legacy_value(self):
+        raw = raw_config()
+        self.assertEqual(0, validate_config(raw)["alerts"]["runway_minutes"])
+        raw["alerts"]["runway_minutes"] = 60
+        self.assertEqual(60, validate_config(raw)["alerts"]["runway_minutes"])
+
     def test_optional_webhook_is_validated_and_balance_secrets_are_redacted(self):
         for value in ("http://open.larksuite.com/open-apis/bot/v2/hook/test",
                       "https://example.com/open-apis/bot/v2/hook/test", "not-a-url", 1):
@@ -113,6 +119,41 @@ class BalanceRouteTests(unittest.TestCase):
         self.assertEqual("10", self.store.state["accounts"][key]["last_threshold"])
         self.assertTrue(monitor.queue.drain(200))
         self.sender.send.assert_called_once_with("normal", "hourly report")
+
+    def test_migration_removes_all_runway_fragments_and_persists_other_messages(self):
+        key = self.config["accounts"][0]["_id"]
+        self.config["alerts"]["runway_minutes"] = 60
+        self.store.state["accounts"][key] = {"last_threshold": "50", "last_threshold_at": 100}
+        for route in ("normal", "balance"):
+            for account_key in (key, "removed-account"):
+                # Exercise real queue fragmentation as well as both old routes.
+                self.queue.enqueue(route, "runway/%s/100" % account_key, "旧时长提醒" * 3000, 100)
+        self.assertGreater(len(self.store.state["outbox"]), 4)
+        self.queue.enqueue("normal", "threshold/%s/50/100" % key, "keep threshold", 100)
+        self.queue.enqueue("normal", "report/hour/100", "keep hourly", 100)
+        self.queue.enqueue("error", "incident/test/100", "keep technical error", 100)
+
+        restored = StateStore(self.path)
+        restored.load()
+        monitor = Monitor(self.config, restored, sender=self.sender, client_factory=Mock())
+        expected = ["keep threshold", "keep hourly", "keep technical error"]
+        self.assertEqual(expected, [item["text"] for item in restored.state["outbox"]])
+        self.assertEqual(["balance", "normal", "error"],
+                         [item["route"] for item in restored.state["outbox"]])
+        self.assertEqual("50", restored.state["accounts"][key]["last_threshold"])
+        self.assertNotIn("last_runway_at", restored.state["accounts"][key])
+        self.assertEqual(restored.state["outbox"], StateStore(self.path).load()["outbox"])
+        self.sender.send.assert_not_called()
+
+        # A second restart must neither restore cancelled reminders nor lose reports.
+        restarted = StateStore(self.path)
+        restarted.load()
+        monitor = Monitor(self.config, restarted, sender=self.sender, client_factory=Mock())
+        self.assertTrue(monitor.queue.drain(100))
+        self.assertCountEqual([("balance", "keep threshold"), ("normal", "keep hourly"),
+                               ("error", "keep technical error")],
+                              [call.args for call in self.sender.send.call_args_list])
+        self.assertEqual([], StateStore(self.path).load()["outbox"])
 
     def test_missing_balance_destination_preserves_pending_and_allows_hourly_delivery(self):
         self.config["lark"]["balance_webhook"] = ""
