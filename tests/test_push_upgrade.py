@@ -91,7 +91,7 @@ class PushUpgradeTests(unittest.TestCase):
         self.amounts[(ANCHOR + 300, "PUSH", "China Mainland")] = 3 * MB
         self.upgrade()
         self.assertTrue(self.monitor.sample(ANCHOR + 11100))
-        self.assertEqual(ANCHOR, self.usage.call_args.args[1])
+        self.assertLessEqual(self.usage.call_args.args[1], ANCHOR)
         self.assertIn("PUSH", self.usage.call_args.args[3])
         self.assertEqual(str(22 * MB), self.record()["result"]["estimated_remaining_bytes"])
         self.assertEqual(self.account["_anchor_id"], self.record()["anchor_id"])
@@ -154,7 +154,7 @@ class PushUpgradeTests(unittest.TestCase):
         self.usage.side_effect = self.fetch
         self.amounts[(ANCHOR, "PUSH", "China Mainland")] = 10 * MB
         self.assertTrue(self.monitor.sample(ANCHOR + 11400))
-        self.assertEqual(ANCHOR, self.usage.call_args.args[1])
+        self.assertLessEqual(self.usage.call_args.args[1], ANCHOR)
         self.assertEqual(ANCHOR + 11100, target)
         self.assertEqual(str(30 * MB), self.record()["result"]["estimated_remaining_bytes"])
         self.assertNotIn("push_backfill_pending", self.record())
@@ -204,7 +204,7 @@ class PushUpgradeTests(unittest.TestCase):
         self.restart()
         ledger = self.record()["ledger"]
         self.assertTrue(self.monitor.sample(ANCHOR + 11100))
-        self.assertEqual(ANCHOR, self.usage.call_args.args[1])
+        self.assertLessEqual(self.usage.call_args.args[1], ANCHOR)
         self.assertIs(ledger, self.record()["ledger"])
         self.assertEqual(initialized, self.record()["funding"]["initialized_at"])
         self.assertEqual(str(30 * MB), self.record()["result"]["estimated_remaining_bytes"])
@@ -222,7 +222,7 @@ class PushUpgradeTests(unittest.TestCase):
         self.amounts[(ANCHOR + 86400, "PUSH", "China Mainland")] = 5 * MB
         self.upgrade()
         self.assertTrue(self.monitor.sample(ANCHOR + day_fourteen + 300))
-        self.assertEqual(ANCHOR, self.usage.call_args.args[1])
+        self.assertLessEqual(self.usage.call_args.args[1], ANCHOR)
         self.assertEqual(str(15 * MB), self.record()["result"]["estimated_remaining_bytes"])
         self.assertEqual(1, self.record()["push_history_version"])
         self.assertNotIn("push_backfill_pending", self.record())

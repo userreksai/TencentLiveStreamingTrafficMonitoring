@@ -20,6 +20,7 @@
     "safety_seconds": 900,
     "safety_factor": "1.10",
     "reconciliation_tolerance_percent": "0.1",
+    "settlement_tolerance_percent": "3",
     "runway_minutes": 0
   },
   "lark": {

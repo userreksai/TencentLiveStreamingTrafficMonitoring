@@ -10,6 +10,7 @@ from .config import format_time, redact
 from .ledger import calculate, new_ledger, upsert_buckets
 from .notifications import NotificationQueue
 from .packages import sync_packages
+from . import settlement
 from .reporting import report_scope, window_usage
 from .tencent import TencentClient, fetch_billable_buckets, fetch_packages, fetch_today_downstream
 
@@ -74,6 +75,10 @@ def dimensions(account):
 def hourly_usage(ledger, start, end, account):
     usage = window_usage(ledger, start, end, account)
     return usage["folded"], usage["complete"]
+
+
+def _text_fingerprint(event):
+    return "pending/%s" % event["delta"]
 
 
 def _more_severe(tag, previous):
@@ -199,15 +204,20 @@ class Monitor:
                 # refunds, usage revisions or already-delivered alert latches.
                 record["anchor_id"] = account["_anchor_id"]
             else:
+                # Settlement alignment comes from official data, not from the
+                # manual anchor, so it survives anchor or scope edits.
+                settled = record.get("settlement")
                 record.clear()
                 record.update(anchor_id=account["_anchor_id"], name=account["name"], quality=False)
+                if settled is not None:
+                    record["settlement"] = settled
                 if account["_anchor"]:
                     anchor = account["_anchor"]
                     record["ledger"] = new_ledger(anchor["time"], anchor["remaining_bytes"], anchor["total_bytes"])
                 if previous:
                     self.discard_balance_alerts(account["_id"])
                     self.queue.incident(account["name"] + "/calibration", "计算基准或统计范围已更改，已按新配置重新建立台账。", now)
-        if (account["_anchor"] is not None and record.get("ledger")
+        if (account["_anchor"] is not None and record.get("ledger") and not self.aligned(record)
                 and "PUSH" in account["services"] and record.get("push_history_version") != 1
                 and not record.get("push_backfill_pending")):
             # Also backfill older releases that already enabled PUSH. Their
@@ -228,6 +238,7 @@ class Monitor:
             record["last_attempt"] = now
             faults = []
             unannounced = []
+            snapshot = None
             name = account["name"]
             client = self.client_factory(account["secret_id"], account["secret_key"],
                                          token=account["session_token"], endpoint=account["endpoint"],
@@ -246,7 +257,14 @@ class Monitor:
             try:
                 anchor = account["_anchor"]
                 end = now // 300 * 300
-                if anchor:
+                lookback = self.config["sampling"]["lookback_minutes"] * 60
+                settled = record.setdefault("settlement", settlement.new_state())
+                settled_start = settlement.collection_start(settled, now, end, lookback, dimensions(account))
+                if self.aligned(record):
+                    # Official settlement replaces the manual anchor; the
+                    # anchor's possibly long history is no longer needed.
+                    start = settled_start
+                elif anchor:
                     if anchor["time"] > now:
                         raise ValueError("校准基准时间在未来，请核对时区与配置")
                     last_success = record.get("last_success", anchor["time"])
@@ -256,15 +274,27 @@ class Monitor:
                     if (record.get("push_backfill_pending") or prior.get("internal_missing_intervals")
                             or prior.get("missing_dimensions")):
                         start = anchor["time"]
+                    start = min(start, settled_start)
                 else:
-                    start = end - self.config["sampling"]["lookback_minutes"] * 60
+                    start = min(end - lookback, settled_start)
                 start = start // 300 * 300
                 if end - start > self.config["sampling"]["max_backfill_days"] * 86400:
                     raise ValueError("需回补的历史超过配置上限，请以近期已确认结算范围重新校准")
                 buckets = fetch_billable_buckets(client, start, end, account["services"], account["regions"])
                 record["last_success"] = now
                 record["last_fetch_end"] = end
-                if anchor:
+                settlement.upsert(settled, buckets, now)
+                if snapshot is not None:
+                    self.observe_settlement(account, record, snapshot, now)
+                settlement.prune(settled, now)
+                if self.aligned(record):
+                    result = self.settlement_result(account, record, now)
+                    record["result"] = result
+                    faults.extend(self.quality_faults(result))
+                    for field in ("push_backfill_pending", "push_backfill_until"):
+                        record.pop(field, None)
+                    self.queue.resolve(name + "/uncalibrated", now)
+                elif anchor:
                     upsert_buckets(record["ledger"], buckets, now)
                     result = calculate(record["ledger"], now,
                                        safety_seconds=self.config["alerts"]["safety_seconds"],
@@ -306,9 +336,9 @@ class Monitor:
                     cutoff = now - 7 * 86400
                     usage["buckets"] = {k: v for k, v in usage["buckets"].items() if v["time"] >= cutoff}
                     record["result"] = None
-                    faults.append("尚未校准计算基准")
+                    faults.append("尚未完成首次结算对齐")
                     self.queue.incident(name + "/uncalibrated",
-                                        "已采集五分钟用量，但未填写 anchor 校准基准，无法可靠计算剩余量。请填写 usage_start、remaining_tb、total_tb。", now)
+                                        "已采集五分钟用量，正在等待腾讯云下一次日结算完成首次自动对齐（通常在次日凌晨），对齐前无法可靠计算剩余量。无需填写 anchor。", now)
                 self.queue.resolve(name + "/collection", now)
                 self.collected.add(account["_id"])
             except Exception as exc:
@@ -332,7 +362,9 @@ class Monitor:
                 record["today_downstream_error"] = True
                 self.queue.incident(name + "/today_downstream", "今日下行流量获取失败：%s" % redact(exc, self.config), now,
                                     fingerprint=getattr(exc, "code", type(exc).__name__))
-            if record.get("inventory_changed"):
+            if record.get("inventory_changed") and not self.aligned(record):
+                # Funding-registry history only matters for the manual anchor
+                # ledger; settlement alignment reads every package officially.
                 faults.extend(record.get("funding", {}).get("issues") or ["套餐历史变更需要核对"])
             if faults:
                 success = False
@@ -360,13 +392,25 @@ class Monitor:
                 active = {lot["id"] for lot in record["result"].get("funding_lots", [])
                           if not lot["baseline"] and lot["active"]}
                 armed = set(record.get("armed_purchase_ids", []))
+                result = record["result"]
+                if result.get("mode") == "settlement" and not record.get("settlement_armed"):
+                    # Switching to settlement mode must not reopen alert levels
+                    # for packages that were already present before it.
+                    armed |= {lot["id"] for lot in result["funding_lots"]
+                              if lot["bought"] is None or lot["bought"] < result["settlement_watermark"]}
+                    record.update(settlement_armed=True, armed_purchase_ids=sorted(armed))
                 if active - armed:
                     self.discard_balance_alerts(account["_id"])
                     for field in ("last_threshold", "last_threshold_at", "last_runway_at"):
                         record.pop(field, None)
                     record["armed_purchase_ids"] = sorted(armed | active)
             if record.get("result") and int(record["result"]["overrun_bytes"]) > 0:
-                self.queue.incident(name + "/uncovered_usage",
+                if record["result"].get("mode") == "settlement":
+                    self.queue.incident(name + "/uncovered_usage",
+                                        "已结算日之后的用量 %s 超出所有可用流量包，超出部分可能按量计费。当天（北京时间）购买的流量包会在次日结算时抵扣当天用量，请尽快购包。" % size(
+                                            record["result"]["overrun_bytes"], 6), now, fingerprint="settlement")
+                else:
+                    self.queue.incident(name + "/uncovered_usage",
                                     "部分历史用量在发生时没有可用套餐覆盖，不能因后续购包视为已抵扣；已对安全余量保留对应预留，请核查可能的按量费用。", now)
             else:
                 self.queue.resolve(name + "/uncovered_usage", now)
@@ -375,6 +419,49 @@ class Monitor:
                 self.business_alerts(account, record, now)
         self.store.save()
         return success
+
+    @staticmethod
+    def aligned(record):
+        return (record.get("settlement") or {}).get("watermark") is not None
+
+    @staticmethod
+    def usage_source(record):
+        """Bucket store behind hourly usage: settlement data once aligned."""
+        if Monitor.aligned(record):
+            return record["settlement"]
+        return record.get("ledger") or record.get("usage", {})
+
+    def settlement_result(self, account, record, now):
+        return settlement.estimate(record["settlement"], (record.get("official") or {}).get("known", {}),
+                                   now, dimensions(account),
+                                   safety_seconds=self.config["alerts"]["safety_seconds"],
+                                   safety_factor=self.config["alerts"]["safety_factor"])
+
+    def observe_settlement(self, account, record, snapshot, now):
+        name = account["name"]
+        settled = record["settlement"]
+        was_aligned = self.aligned(record)
+        event = settlement.observe(settled, snapshot["known"], now, dimensions(account),
+                                   self.config["alerts"]["settlement_tolerance_percent"])
+        offset = 8 * 3600
+        if event["status"] == "aligned":
+            LOG.info("账号 %s 已按官方结算对齐至 %s：官方扣量 %s，本地折算 %s%s", name,
+                     format_time(event["watermark"], offset), size(event["delta"], 6), size(event["local"], 6),
+                     "（流量包已扣完，超出部分按量计费）" if event["overflow"] else "")
+            self.queue.resolve(name + "/settlement", now)
+            if not was_aligned:
+                LOG.info("账号 %s 已切换为按官方日结算自动对齐，此后无需维护 anchor", name)
+        elif event["status"] == "revised":
+            LOG.info("账号 %s 的官方已结算用量发生修订（%s），已以官方数据为准", name, size(event["delta"], 6))
+        elif event["status"] == "pending" and now - event["since"] >= 3 * 3600:
+            details = []
+            for item in event["checked"]:
+                window = "%s ～ %s" % (format_time(item["start"], offset).rsplit(" ", 1)[0],
+                                      format_time(item["end"], offset).rsplit(" ", 1)[0])
+                local = "本地数据不完整" if item["local"] is None else "本地折算 %s" % size(item["local"], 6)
+                details.append("%s：%s" % (window, local))
+            self.queue.incident(name + "/settlement", "腾讯云已结算用量增加 %s，与本地折算不一致，暂沿用上一次结算基准继续估算。%s" % (
+                size(event["delta"], 6), "；".join(details)), now, fingerprint=_text_fingerprint(event))
 
     def quality_faults(self, result):
         issues = []
@@ -426,8 +513,7 @@ class Monitor:
         complete = True
         for account in self.config["accounts"]:
             record = self.store.state["accounts"].get(account["_id"], {})
-            ledger = record.get("ledger") or record.get("usage", {})
-            usage = window_usage(ledger, start, slot, account)
+            usage = window_usage(self.usage_source(record), start, slot, account)
             valid = record.get("anchor_id") == account["_anchor_id"]
             complete = complete and valid and usage["complete"] == usage["expected"]
             signatures.append((account["_id"], valid, usage["signature"]))
@@ -468,6 +554,16 @@ class Monitor:
                 lines.append("今日下行流量：待更新")
                 continue
             official = record.get("official")
+            if self.aligned(record):
+                lines.extend(self.settlement_lines(account, record, official, now))
+                lines.append("今日下行流量：%s" % self.today_text(record, now))
+                usage = window_usage(self.usage_source(record), start, slot, account)
+                label = "一小时内流量包用量" if period == 3600 else "本统计窗口流量包用量"
+                amount = size(usage["folded"], 6)
+                if usage["complete"] != usage["expected"]:
+                    amount += "（数据不完整，%s/%s 段；仅已到达用量）" % (usage["complete"], usage["expected"])
+                lines.append("%s：%s" % (label, amount))
+                continue
             if official:
                 for package in official["packages"]:
                     lines.append("%s（ID %s）%s" % (package["name"], package["id"],
@@ -485,13 +581,39 @@ class Monitor:
                     lines.append("流量包估算剩余：%s（%.2f%%）" % (
                         size(result["estimated_remaining_bytes"]), Decimal(result["remaining_percent"])))
             lines.append("今日下行流量：%s" % self.today_text(record, now))
-            usage = window_usage(record.get("ledger") or record.get("usage", {}), start, slot, account)
+            usage = window_usage(self.usage_source(record), start, slot, account)
             label = "一小时内流量包用量" if period == 3600 else "本统计窗口流量包用量"
             amount = size(usage["folded"], 6)
             if usage["complete"] != usage["expected"]:
                 amount += "（数据不完整，%s/%s 段；仅已到达用量）" % (usage["complete"], usage["expected"])
             lines.append("%s：%s" % (label, amount))
         return "\n".join(lines)
+
+    def settlement_lines(self, account, record, official, now):
+        """One estimate per package; each is capped by that package's own total."""
+        result = self.settlement_result(account, record, now)
+        reliable = record.get("quality") and not (list(record.get("issues", [])) + self.quality_faults(result))
+        lots = {lot["id"]: lot for lot in result["funding_lots"]}
+        lines = []
+        for package in (official or {}).get("packages", []):
+            lines.append("%s（ID %s）%s" % (package["name"], package["id"],
+                         "使用中" if package["status"] == 1 else "备用未使用"))
+            lot = lots.get(package["id"])
+            if not reliable:
+                continue
+            if lot is None:
+                lines.append("流量包估算剩余：待结算核对")
+            else:
+                lines.append("流量包估算剩余：%s（%.2f%%）" % (
+                    size(lot["remaining_bytes"]),
+                    Decimal(lot["remaining_bytes"]) * 100 / Decimal(lot["total_bytes"])))
+        if not reliable:
+            lines.append("流量包估算剩余：暂不可可靠计算（详见异常通知）")
+        elif not lines:
+            lines.append("流量包估算剩余：0.000 TB（无可用流量包）")
+        if reliable and int(result["overrun_bytes"]) > 0:
+            lines.append("超出流量包用量：%s（可能按量计费，当天购包可抵扣）" % size(result["overrun_bytes"], 6))
+        return lines
 
     def reports(self, now, force=False):
         cfg = self.config

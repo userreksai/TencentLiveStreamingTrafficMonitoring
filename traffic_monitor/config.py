@@ -123,6 +123,10 @@ def validate_config(raw, path=None):
     alerts["safety_factor"] = str(number(alerts.get("safety_factor", "1.10"), "alerts.safety_factor", 1, 10))
     alerts["reconciliation_tolerance_percent"] = str(number(
         alerts.get("reconciliation_tolerance_percent", "0.1"), "alerts.reconciliation_tolerance_percent", 0, 100))
+    # Allowed relative difference between an official daily settlement and the
+    # locally folded usage of the same Beijing day(s) before aligning to it.
+    alerts["settlement_tolerance_percent"] = str(number(
+        alerts.get("settlement_tolerance_percent", "3"), "alerts.settlement_tolerance_percent", 0, 50))
     lark = cfg["lark"]
     for route in ("normal", "error"):
         lark[route + "_webhook"] = validate_webhook(lark.get(route + "_webhook", ""), "lark." + route + "_webhook")
