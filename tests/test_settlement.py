@@ -55,17 +55,21 @@ class ObserveTests(unittest.TestCase):
         self.assertEqual("aligned", event["status"])
         self.assertEqual(bj("2026-11-10T00:00:00"), state["watermark"])
 
-    def test_mismatch_or_partial_update_keeps_previous_base(self):
+    def test_mismatch_after_first_alignment_is_accepted_as_official(self):
         state = settlement.new_state()
         uniform(state, bj("2026-11-09T00:00:00"), bj("2026-11-10T10:00:00"), 10)
-        settlement.observe(state, known(a=(23.6, 1, None)), bj("2026-11-10T03:00:00"), DIMS, "3")
-        event = settlement.observe(state, known(a=(19.6, 1, None)), bj("2026-11-10T05:35:00"), DIMS, "3")
-        self.assertEqual("pending", event["status"])
-        self.assertIsNone(state["watermark"])
-        self.assertEqual(str(int(Decimal("23.6") * TB)), state["base"]["a"]["left"])
-        # The rest of the same settlement arrives: now it matches.
-        self.assertEqual("aligned", settlement.observe(
-            state, known(a=(13.6, 1, None)), bj("2026-11-10T05:40:00"), DIMS, "3")["status"])
+        settlement.observe(state, known(a=(23.6, 1, None)), bj("2026-11-10T03:00:00"), DIMS)
+        state["watermark"] = bj("2026-11-09T00:00:00")
+        # Official 4 TB vs local 10 TB: no tolerance, Tencent wins.
+        event = settlement.observe(state, known(a=(19.6, 1, None)), bj("2026-11-10T05:35:00"), DIMS)
+        self.assertEqual("aligned", event["status"])
+        self.assertEqual(bj("2026-11-10T00:00:00"), state["watermark"])
+        self.assertEqual(str(int(Decimal("19.6") * TB)), state["base"]["a"]["left"])
+        # A late update of the same settled day is applied as a revision.
+        self.assertEqual("revised", settlement.observe(
+            state, known(a=(13.6, 1, None)), bj("2026-11-10T05:40:00"), DIMS)["status"])
+        self.assertEqual(str(int(Decimal("13.6") * TB)), state["base"]["a"]["left"])
+        self.assertEqual(bj("2026-11-10T00:00:00"), state["watermark"])
 
     def test_exhausted_packages_accept_a_short_settlement_as_overflow(self):
         state = settlement.new_state()
@@ -75,13 +79,22 @@ class ObserveTests(unittest.TestCase):
         self.assertEqual("aligned", event["status"])
         self.assertTrue(event["overflow"])
 
-    def test_incomplete_local_day_cannot_align(self):
+    def test_first_alignment_still_needs_a_complete_local_day(self):
         state = settlement.new_state()
         uniform(state, bj("2026-11-09T06:00:00"), bj("2026-11-10T10:00:00"), 10)
         settlement.observe(state, known(a=(23.6, 1, None)), bj("2026-11-10T03:00:00"), DIMS, "3")
         event = settlement.observe(state, known(a=(13.6, 1, None)), bj("2026-11-10T05:35:00"), DIMS, "3")
         self.assertEqual("pending", event["status"])
         self.assertIsNone(event["checked"][0]["local"])
+
+    def test_aligned_state_accepts_settlement_even_without_local_data(self):
+        state = settlement.new_state()
+        settlement.observe(state, known(a=(23.6, 1, None)), bj("2026-12-08T03:00:00"), DIMS)
+        state["watermark"] = bj("2026-12-08T00:00:00")
+        event = settlement.observe(state, known(a=(16.2, 1, None)), bj("2026-12-09T12:00:00"), DIMS)
+        self.assertEqual("aligned", event["status"])
+        self.assertIsNone(event["local"])
+        self.assertEqual(bj("2026-12-09T00:00:00"), state["watermark"])
 
 
 class EstimateTests(unittest.TestCase):
@@ -192,6 +205,24 @@ class MonitorSettlementTests(unittest.TestCase):
         self.assertTrue(any("与本地折算不一致" in text for text in self.sender.route("error")))
         self.assertIsNone(self.record()["settlement"]["watermark"])
 
+    def test_aligned_account_takes_mismatched_settlement_and_clears_old_incident(self):
+        self.monitor.sample(bj("2026-11-10T03:00:00"))
+        self.packages = [self.package("321018", "13.6", 1)]
+        self.monitor.sample(bj("2026-11-10T05:35:00"))
+        self.assertEqual(bj("2026-11-10T00:00:00"), self.record()["settlement"]["watermark"])
+        # Same situation as the production alert: an old pending mismatch is open.
+        name = self.config["accounts"][0]["name"]
+        self.record()["settlement"]["pending"] = {"since": bj("2026-11-11T08:00:00"), "delta": "1"}
+        self.monitor.queue.incident(name + "/settlement", "旧异常", bj("2026-11-11T08:00:00"), fingerprint="pending/1")
+        # Next settlement differs a lot from local usage (10 TB local vs 1 TB official).
+        self.packages = [self.package("321018", "12.6", 1)]
+        self.monitor.sample(bj("2026-11-11T09:00:00"))
+        self.monitor.sample(bj("2026-11-11T13:00:00"))
+        self.monitor.queue.drain(bj("2026-11-11T13:00:00"))
+        self.assertEqual(bj("2026-11-11T00:00:00"), self.record()["settlement"]["watermark"])
+        self.assertIsNone(self.record()["settlement"]["pending"])
+        self.assertFalse(any("与本地折算不一致" in text for text in self.sender.route("error")))
+        self.assertEqual(str(int(Decimal("12.6") * TB)), self.record()["settlement"]["base"]["321018"]["left"])
 
 if __name__ == "__main__":
     unittest.main()

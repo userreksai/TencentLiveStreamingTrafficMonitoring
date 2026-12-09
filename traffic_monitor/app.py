@@ -446,7 +446,8 @@ class Monitor:
         offset = 8 * 3600
         if event["status"] == "aligned":
             LOG.info("账号 %s 已按官方结算对齐至 %s：官方扣量 %s，本地折算 %s%s", name,
-                     format_time(event["watermark"], offset), size(event["delta"], 6), size(event["local"], 6),
+                     format_time(event["watermark"], offset), size(event["delta"], 6),
+                     "本地数据不完整" if event["local"] is None else size(event["local"], 6),
                      "（流量包已扣完，超出部分按量计费）" if event["overflow"] else "")
             self.queue.resolve(name + "/settlement", now)
             if not was_aligned:
@@ -454,13 +455,15 @@ class Monitor:
         elif event["status"] == "revised":
             LOG.info("账号 %s 的官方已结算用量发生修订（%s），已以官方数据为准", name, size(event["delta"], 6))
         elif event["status"] == "pending" and now - event["since"] >= 3 * 3600:
+            # Only possible before the first alignment; afterwards every
+            # official settlement is accepted as is.
             details = []
             for item in event["checked"]:
                 window = "%s ～ %s" % (format_time(item["start"], offset).rsplit(" ", 1)[0],
                                       format_time(item["end"], offset).rsplit(" ", 1)[0])
                 local = "本地数据不完整" if item["local"] is None else "本地折算 %s" % size(item["local"], 6)
                 details.append("%s：%s" % (window, local))
-            self.queue.incident(name + "/settlement", "腾讯云已结算用量增加 %s，与本地折算不一致，暂沿用上一次结算基准继续估算。%s" % (
+            self.queue.incident(name + "/settlement", "腾讯云已结算用量增加 %s，与本地折算不一致，暂未完成首次结算对齐，继续按 anchor 台账估算。%s" % (
                 size(event["delta"], 6), "；".join(details)), now, fingerprint=_text_fingerprint(event))
 
     def quality_faults(self, result):

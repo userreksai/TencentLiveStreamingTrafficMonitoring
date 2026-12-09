@@ -6,9 +6,11 @@ current day is never included. The settlement clock time itself is not
 published and is not needed here.
 
 A settlement is detected when the official ``Used`` total of all packages
-changes. The increase is checked against the locally folded usage of the
-Beijing days it should cover. Only a matching increase moves the watermark,
-so a partial or unexpected update never rebases the estimate.
+changes. The first increase is checked against local usage before leaving
+the manual anchor ledger. After that every increase is accepted without a
+tolerance: the watermark moves to 00:00 of the current Beijing day and the
+official balance becomes the new base. A later partial/late update of the same day is applied
+as a revision, so the estimate always follows Tencent's settled figures.
 
     package estimate = official Left at the watermark
                        - folded local usage after the watermark
@@ -125,12 +127,14 @@ def interval_usage(state, start, end, dimensions, ratios=DEFAULT_RATIOS):
     return totals
 
 
-def observe(state, known, now, dimensions, tolerance_percent):
+def observe(state, known, now, dimensions, tolerance_percent=None):
     """Compare a complete official snapshot with the stored base.
 
     Returns an event dict whose ``status`` is bootstrap, unchanged, aligned,
-    revised or pending. Only aligned and revised replace the base snapshot
-    after a Used change; pending keeps the previous, self-consistent base.
+    revised or pending. After the first alignment every official Used
+    increase is accepted as is (Tencent is the source of truth), so pending
+    only occurs before it; ``tolerance_percent`` applies to that first
+    switch from the anchor ledger only.
     """
     current = {identifier: dict(item) for identifier, item in known.items()}
     if state.get("base") is None:
@@ -148,11 +152,40 @@ def observe(state, known, now, dimensions, tolerance_percent):
         # official figure is authoritative and the covered range is unchanged.
         state.update(base=current, base_seen=now, pending=None)
         return {"status": "revised", "delta": delta}
-    if watermark is not None:
-        windows = [(watermark, boundary)]
-    else:
-        windows = [(boundary - days * DAY, boundary) for days in CANDIDATE_DAYS]
-    tolerance = Decimal(str(tolerance_percent)) / 100
+    if watermark is None:
+        return _first_alignment(state, current, delta, boundary, now, dimensions, tolerance_percent)
+    # Once aligned, Tencent's daily settlement is authoritative: any increase
+    # moves the watermark to 00:00 of the current Beijing day with no tolerance
+    # check. The local figure is kept only for the log and history.
+    local = None
+    if covered(state, watermark, boundary, dimensions):
+        local = sum(interval_usage(state, watermark, boundary, dimensions).values(), Decimal(0))
+    overflow = not _funded(current, boundary)
+    state["history"] = (state.get("history") or [])[-9:] + [{
+        "watermark": boundary, "official": _text(delta),
+        "local": None if local is None else _text(local),
+        "overflow": overflow, "detected_at": now}]
+    state.update(watermark=boundary, base=current, base_seen=now, pending=None)
+    return {"status": "aligned", "watermark": boundary, "delta": delta, "local": local,
+            "overflow": overflow}
+
+
+def _funded(current, end):
+    """Packages that could have paid for usage before ``end`` and still have quota."""
+    return [item for item in current.values()
+            if item["status"] not in INACTIVE_STATUSES and Decimal(item["left"]) > 0
+            and (item.get("bought") is None or item["bought"] < end)]
+
+
+def _first_alignment(state, current, delta, boundary, now, dimensions, tolerance_percent):
+    """Switch from the manual anchor ledger only on a verified settlement.
+
+    Until the first alignment an official Used change is not yet known to be
+    a daily settlement, so it is still checked against the local usage of the
+    last one to three Beijing days.
+    """
+    windows = [(boundary - days * DAY, boundary) for days in CANDIDATE_DAYS]
+    tolerance = Decimal(str(tolerance_percent if tolerance_percent is not None else 3)) / 100
     checked = []
     for start, end in windows:
         if not covered(state, start, end, dimensions):
@@ -160,12 +193,8 @@ def observe(state, known, now, dimensions, tolerance_percent):
             continue
         local = sum(interval_usage(state, start, end, dimensions).values(), Decimal(0))
         checked.append({"start": start, "end": end, "local": _text(local)})
-        # Packages that could have paid for this window and still have quota.
-        funded = [item for item in current.values()
-                  if item["status"] not in INACTIVE_STATUSES and Decimal(item["left"]) > 0
-                  and (item.get("bought") is None or item["bought"] < end)]
         matched = abs(delta - local) <= local * tolerance
-        overflow = not funded and delta < local
+        overflow = not _funded(current, end) and delta < local
         if matched or overflow:
             state["history"] = (state.get("history") or [])[-9:] + [{
                 "watermark": end, "official": _text(delta), "local": _text(local),
